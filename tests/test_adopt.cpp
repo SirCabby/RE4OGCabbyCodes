@@ -8,6 +8,11 @@
 //   RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' shim adopt
 //   RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' none adopt
 //   wine tests/build/test_adopt.exe 'Z:\<dir>\' none class          (Wine's way, as before)
+//   i686-w64-mingw32-g++ -std=c++20 -O2 -Wall -DWIN32_LEAN_AND_MEAN -shared -static -Wl,--kill-at tests/fake_reshade.cpp
+//       -o tests/build/fake_reshade.dll                                  (ReShade's stand-in, beside this exe)
+//   RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' reshade adopt
+//   RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' overlay+reshade adopt
+//   wine tests/build/test_adopt.exe 'Z:\<dir>\' reshade class
 //
 // One process per run (the proxy keeps its state; RE4CC_ADOPT makes it take
 // the Windows path under Wine). A prefix with Wine's null graphics driver
@@ -46,6 +51,19 @@
 // IDirect3D9 class's vtable, over whatever is there, and that CreateDevice calls
 // d3d9's own. The game's IDirect3D9 must have a vtable of its own, and every
 // CreateDevice must go on through the shim.
+//
+// "reshade" plays ReShade's d3d9.dll in the game's folder (tests/fake_reshade.cpp,
+// loaded from this exe's folder: what ReShade 6.8.0 does to the IDirect3D9). It is
+// in the exe's Direct3DCreate9 import before the proxy loads, calls on to what was
+// there - d3d9's, or with "overlay+reshade" the overlay's (two RE6CabbyCodes
+// players' set-up, 2026-12-03) - and hooks CreateDevice in the vtable of the
+// object it hands out, keeping the slot's address; its CreateDevice finds its
+// original again by the address of slot 16 in the vtable the object has at the
+// time. Every CreateDevice must reach it and find its original: the Windows path
+// calls on with the game's IDirect3D9 back on the vtable it came with - from the
+// proxy's copy ReShade found nothing and called address 0, those players' crash.
+// The proxy's log must name the stand-in (its ReShadeVersion export), and after
+// its CreateDevice calls the game's IDirect3D9 must be on its copy again.
 #include <windows.h>
 #include <d3d9.h>
 
@@ -60,6 +78,9 @@ HMODULE g_proxy = nullptr;
 bool g_expect_adopt = false;
 bool g_overlay = false;
 bool g_shim = false;
+bool g_reshade = false;
+volatile LONG* g_rs_creates = nullptr;  // ReShade's stand-in: its CreateDevice called
+volatile LONG* g_rs_found = nullptr;    // ... and its original found by the object's vtable
 std::string g_dir;
 
 void check(bool ok, const char* what) {
@@ -422,6 +443,7 @@ DWORD WINAPI gx_thread(LPVOID) {
   } else {
     check(in_proxy(vtable_of(d3d)[16]), "IDirect3D9's CreateDevice is the proxy's (in place)");
   }
+  void** const d3d_vt = vtable_of(d3d);  // the game's IDirect3D9's own (its copy, on the Windows path)
   if (g_shim) check(d3d_cls[16] == reinterpret_cast<void*>(&shim_create_device), "the class's CreateDevice is the shim's");
   HWND w = make_window("RE4HDWnd", "Resident Evil 4");
   HWND other_w = make_window("RE4CCOther", "a tool's window");
@@ -444,6 +466,8 @@ DWORD WINAPI gx_thread(LPVOID) {
   check(frame(other) && !looped(), "the device for another window still presents");
   if (g_overlay) check(g_ov_devices == 3, "all 3 devices were made through the overlay's IDirect3D9");
   if (g_shim) check(g_shim_cd_calls == 3, "all 3 CreateDevice calls went on through the shim's");
+  if (g_expect_adopt)
+    check(vtable_of(d3d) == d3d_vt, "after its 3 CreateDevice calls the game's IDirect3D9 is on its own vtable again");
   other->Release();
   d3d->Release();
   plain->Release();
@@ -460,6 +484,22 @@ int run() {
   // The overlay or the shim is in the exe's import before the proxy loads.
   if (g_overlay) write_slot(slot, 0, reinterpret_cast<void*>(&ov_create9));
   if (g_shim) write_slot(slot, 0, reinterpret_cast<void*>(&shim_create9));
+  // ReShade's d3d9.dll in front of that (the game's import binds to it): its stand-in, from this exe's folder.
+  if (g_reshade) {
+    char exe[MAX_PATH] = "";
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string path = exe;
+    path = path.substr(0, path.find_last_of("\\/") + 1) + "fake_reshade.dll";
+    HMODULE rs = LoadLibraryA(path.c_str());
+    const auto next = rs ? reinterpret_cast<void(WINAPI*)(void*)>(GetProcAddress(rs, "FakeReShadeNext")) : nullptr;
+    void* const create9 = rs ? reinterpret_cast<void*>(GetProcAddress(rs, "Direct3DCreate9")) : nullptr;
+    g_rs_creates = rs ? reinterpret_cast<volatile LONG*>(GetProcAddress(rs, "FakeReShadeCreates")) : nullptr;
+    g_rs_found = rs ? reinterpret_cast<volatile LONG*>(GetProcAddress(rs, "FakeReShadeFound")) : nullptr;
+    check(next && create9 && g_rs_creates && g_rs_found, "ReShade's stand-in loaded (fake_reshade.dll, beside this exe)");
+    if (!next || !create9 || !g_rs_creates || !g_rs_found) return 1;
+    next(*slot);  // what the import holds now: d3d9's, or the overlay's in front of it
+    write_slot(slot, 0, create9);
+  }
   g_proxy = LoadLibraryA((g_dir + "steam_api.dll").c_str());
   check(g_proxy != nullptr, "proxy loaded");
   if (!g_proxy) return 1;
@@ -487,6 +527,20 @@ int run() {
   } else {
     check(log.find("overlay ready (hwnd=") != std::string::npos, "the proxy's log: the panel ready");
   }
+  if (g_reshade) {
+    char what[160];
+    std::snprintf(what, sizeof(what), "all 3 CreateDevice calls reached ReShade's hook, which found its original by the "
+                  "object's vtable each time (%ld reached, %ld found)", *g_rs_creates, *g_rs_found);
+    check(*g_rs_creates == 3 && *g_rs_found == 3, what);
+    check(log.find("fake_reshade.dll: ReShade 6.8.0 (a stand-in), in the game's folder in front of the system's") !=
+              std::string::npos,
+          "the proxy's log names the DLL the import led to: ReShade, its version, in the game's folder");
+    check(log.find("goes on to fake_reshade.dll+0x") != std::string::npos,
+          "the proxy's log: the game's first CreateDevice went on to ReShade's hook");
+    if (g_expect_adopt)
+      check(log.find("the IDirect3D9 back on the vtable it came with") != std::string::npos,
+            "the proxy's log: ... with the game's IDirect3D9 back on the vtable it came with");
+  }
   return static_cast<int>(rc);
 }
 
@@ -494,22 +548,25 @@ int run() {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::printf("usage: test_adopt.exe <dir with steam_api.dll + steam_api_orig.dll> overlay|shim|none adopt|class\n");
+    std::printf("usage: test_adopt.exe <dir with steam_api.dll + steam_api_orig.dll> "
+                "overlay|shim|none|reshade|overlay+reshade adopt|class\n");
     return 2;
   }
   g_dir = argv[1];
   if (!g_dir.empty() && g_dir.back() != '\\' && g_dir.back() != '/') g_dir += '\\';
   g_overlay = std::strstr(argv[2], "overlay") != nullptr;
   g_shim = std::strstr(argv[2], "shim") != nullptr;
+  g_reshade = std::strstr(argv[2], "reshade") != nullptr;
   g_expect_adopt = std::strcmp(argv[3], "adopt") == 0;
   // The proxy's ini: the panel drawn on every frame, no game to look for, no tick, no input guard.
   if (FILE* f = std::fopen((g_dir + "RE4OGCabbyCodes.ini").c_str(), "w")) {
     std::fputs("AlwaysShow = 1\nDisable = game,tick,input\n", f);
     std::fclose(f);
   }
-  std::printf("D3D9 the way bio4.exe uses it (its render thread), %s%s, expecting %s:\n",
+  std::printf("D3D9 the way bio4.exe uses it (its render thread), %s%s%s, expecting %s:\n",
               g_overlay ? "the Steam overlay's way of hooking" : "no overlay",
-              g_shim ? ", Windows' compatibility shim" : "", g_expect_adopt ? "vtables of their own" : "the class hooks");
+              g_shim ? ", Windows' compatibility shim" : "", g_reshade ? ", ReShade's d3d9.dll in front" : "",
+              g_expect_adopt ? "vtables of their own" : "the class hooks");
   const int rc = run();
   if (looped()) std::printf("  LOOP: the overlay's hook and the proxy's called each other (a stack overflow in the game)\n");
   std::printf("%s (%d failure(s))\n", g_failures || rc ? "FAILED" : "PASSED", g_failures);

@@ -15,9 +15,16 @@
 // Present, in the copy. re4_tweaks (dinput8.dll) wraps the IDirect3D9 and the
 // device it hands the game in objects of its own: those call the real objects,
 // whose vtables (or private copies) hold these hooks, so both overlays draw.
+// The adopted IDirect3D9's CreateDevice calls on with the object back on the
+// vtable it came with (adopt::AsGiven): ReShade's hook there finds its original
+// by the object's vtable, and from the copy found none (a crash at the start -
+// RE6CabbyCodes' players, 2026-12-03, with this same code).
 
 #include <windows.h>
 #include <d3d9.h>
+
+#include <cstdio>
+#include <cstring>
 
 #include "overlay.h"
 
@@ -352,6 +359,24 @@ HRESULT adopt_device(IDirect3DDevice9* device, HWND hwnd, const D3DPRESENT_PARAM
   return hr;
 }
 
+// The first CreateDevice: where it goes on to (a crash in the call ends the log here).
+void log_create_device(void* to, const adopt::AsGiven& as_given) {
+  static volatile LONG logged = 0;
+  if (InterlockedExchange(&logged, 1)) return;
+  char where[MAX_PATH + 32];
+  re4cc::describe_address(to, where, sizeof(where));
+  if (as_given.back()) {
+    char vt[MAX_PATH + 32];
+    re4cc::describe_address(static_cast<void*>(as_given.orig), vt, sizeof(vt));
+    logf("dx9: the game's CreateDevice (thread %lu) goes on to %s, the IDirect3D9 back on the vtable it came with (%s) "
+         "for the call - a hook there may find its original by it, as ReShade's does",
+         GetCurrentThreadId(), where, vt);
+  } else {
+    logf("dx9: the game's CreateDevice (thread %lu) goes on to %s%s", GetCurrentThreadId(), where,
+         adopt::enabled() ? " (the IDirect3D9 is not on the mod's copy: left on its vtable as it is)" : "");
+  }
+}
+
 HRESULT __stdcall hk_create_device(IDirect3D9* self, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                    D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
   const auto orig = reinterpret_cast<CreateDeviceFn>(
@@ -359,6 +384,11 @@ HRESULT __stdcall hk_create_device(IDirect3D9* self, UINT adapter, D3DDEVTYPE ty
   HRESULT hr;
   {
     adopt::CallingOn on;
+    // The IDirect3D9 on the vtable it came with while the call goes on (adopt.h, AsGiven): a hook in it may find its
+    // original by the object's vtable - ReShade's does, and from the mod's copy it called address 0. The game makes
+    // its devices on one thread (bio4.exe: its render thread), and no other thread makes one meanwhile.
+    adopt::AsGiven as_given(self);
+    log_create_device(reinterpret_cast<void*>(orig), as_given);
     hr = orig(self, adapter, type, focus, flags, pp, out);
   }
   if (FAILED(hr) || !out || !*out) {
@@ -416,7 +446,8 @@ HRESULT __stdcall hk_create_device(IDirect3D9* self, UINT adapter, D3DDEVTYPE ty
 // into d3d9.dll's class vtable on every Direct3DCreate9, over whatever was put
 // there before; a private copy keeps the hook whatever happens to the class.
 // The copy's CreateDevice calls on through the class's slot as it is at the
-// time (a shim's, then d3d9.dll's).
+// time (a shim's, ReShade's, then d3d9.dll's), with the object back on that
+// vtable for the call (hk_create_device).
 IDirect3D9* adopt_d3d(IDirect3D9* d3d) {
   const auto vt = mem::read<uintptr_t>(reinterpret_cast<uintptr_t>(d3d));
   void* now = mem::read<void*>(vt + kCreateDevice * sizeof(void*));
@@ -439,6 +470,36 @@ IDirect3D9* adopt_d3d(IDirect3D9* d3d) {
            static_cast<void*>(d3d), where);
   }
   return d3d;
+}
+
+// The file a d3d9.dll function is in, and whose: one in the game's folder is
+// another tool's, in front of the system's. ReShade's names itself (its
+// ReShadeVersion export points at its version's text).
+void describe_d3d9(void* fn, HMODULE exe, char* out, size_t n) {
+  HMODULE m = nullptr;
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          static_cast<LPCSTR>(fn), &m) ||
+      !m) {
+    std::snprintf(out, n, "in no module");
+    return;
+  }
+  char path[MAX_PATH] = "?", game[MAX_PATH] = "";
+  GetModuleFileNameA(m, path, MAX_PATH);
+  GetModuleFileNameA(exe, game, MAX_PATH);
+  const char* slash = std::strrchr(game, '\\');
+  const size_t len = slash ? static_cast<size_t>(slash - game) + 1 : 0;
+  const bool beside = len && !_strnicmp(path, game, len) && !std::strchr(path + len, '\\');
+  char version[40] = "";
+  const auto* named = reinterpret_cast<const char* const*>(GetProcAddress(m, "ReShadeVersion"));
+  if (named && mem::readable(named, sizeof(*named)) && *named) {
+    size_t i = 0;
+    for (const char* c = *named; i + 1 < sizeof(version) && mem::readable(c, 1) && *c; ++c) version[i++] = *c;
+    version[i] = '\0';
+  }
+  const char* where = beside ? ", in the game's folder in front of the system's" : "";
+  if (version[0]) std::snprintf(out, n, "%s: ReShade %s%s", path, version, where);
+  else if (beside) std::snprintf(out, n, "%s: another tool's%s", path, where);
+  else std::snprintf(out, n, "%s", path);
 }
 
 IDirect3D9* WINAPI hk_create9(UINT sdk) {
@@ -464,10 +525,11 @@ bool install_import(HMODULE exe) {
   }
   g_real_create9 = reinterpret_cast<Create9Fn>(prev);
   g_iat_slot = mem::iat_slot(exe, "d3d9.dll", "Direct3DCreate9");
-  // Where it led: d3d9.dll, or a shim or wrapper in front of it.
-  char where[MAX_PATH + 32];
+  // Where it led: d3d9.dll, or a shim or wrapper in front of it (ReShade's d3d9.dll in Bin32, named).
+  char where[MAX_PATH + 32], file[MAX_PATH + 128];
   re4cc::describe_address(prev, where, sizeof(where));
-  logf("overlay: bio4.exe's Direct3DCreate9 import hooked (it led to %s)", where);
+  describe_d3d9(prev, exe, file, sizeof(file));
+  logf("overlay: bio4.exe's Direct3DCreate9 import hooked (it led to %s - %s)", where, file);
   return true;
 }
 

@@ -57,6 +57,14 @@ i686-w64-mingw32-g++ -std=c++20 -O2 -Wall -DWIN32_LEAN_AND_MEAN -static tests/te
     -luser32 -o tests/build/test_adopt.exe       # + a folder with build/steam_api.dll and the stock DLL as _orig
 RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' overlay adopt   # also: shim adopt, none adopt,
                                                 # none class (no RE4CC_ADOPT); "overlay class" must LOOP
+# - beside ReShade's d3d9.dll (a stand-in doing what ReShade 6.8.0 does, loaded from the test's own folder):
+i686-w64-mingw32-g++ -std=c++20 -O2 -Wall -DWIN32_LEAN_AND_MEAN -shared -static -Wl,--kill-at tests/fake_reshade.cpp \
+    -o tests/build/fake_reshade.dll
+RE4CC_ADOPT=1 wine tests/build/test_adopt.exe 'Z:\<dir>\' overlay+reshade adopt   # also: reshade adopt, reshade class
+# - and adopt.cpp's AsGiven (the object back on its own vtable for a call on) on its own:
+i686-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -DWIN32_LEAN_AND_MEAN -DNOMINMAX -static -Isrc tests/test_asgiven.cpp \
+    -o tests/build/test_asgiven.exe
+wine tests/build/test_asgiven.exe                                                # "PASSED"
 # - and the input guard with the game's devices as Wine's dinput8 makes them or as the overlay wraps them:
 i686-w64-mingw32-g++ -std=c++20 -O2 -Wall -DWIN32_LEAN_AND_MEAN -DNOMINMAX -static -Isrc tests/test_input.cpp \
     src/input.cpp src/config.cpp src/crash.cpp tests/log_stub.cpp -ldinput8 -ldxguid -luser32 -o tests/build/test_input.exe
@@ -234,12 +242,27 @@ mod has run only under Proton. What the earlier mods met on Windows, and where t
   game's window is known by its class, RE4HDWnd - bio4.exe makes it on its render thread, not on the
   thread that loaded the mod. `tests/test_adopt.cpp` plays the overlay as its RTTI shows it
   (`IWrapIDirect3D9` around d3d9's, no wrapper of the device: its methods hooked by slot at every
-  CreateDevice, the swap chains' Present at every GetSwapChain): all 39 checks pass, and the class path
+  CreateDevice, the swap chains' Present at every GetSwapChain): all 40 checks pass, and the class path
   beside it loops as it would on Windows. The RTTI is read from `GameOverlayRenderer64.dll` (Linux Steam
   ships the 64-bit one, in `~/.local/share/Steam`); the 32-bit one, which bio4.exe gets, is the same code's.
 - **Windows' compatibility shim** (apphelp.dll writing its own CreateDevice into d3d9's class vtable at every
   Direct3DCreate9 - RE3-1999CabbyCodes' first Windows run saw no device): every IDirect3D9 the game makes
   is adopted; test_adopt's "shim" passes. Whether Windows shims bio4.exe at all is not known.
+- **ReShade's d3d9.dll** (2026-12-03; the user, after two RE6CabbyCodes players' logs - the same adopt code -
+  ended at the game's first CreateDevice with ReShade 6.8.0 in front: "fix all of them and remind me which mods
+  were updated"). ReShade's vtable hooks keep the address of the slot they wrote (`&vtable[16]`), and its
+  IDirect3D9::CreateDevice finds its original again at `vtable_from_instance(pD3D) + 16`, the object's vtable at
+  that moment: from the mod's copy it found nothing and called address 0 (`executing address 00000000`).
+  Never met here - under Proton the class's vtable is hooked in place, the slot's address unchanged - but this
+  mod gave the game's IDirect3D9 the same copy on Windows. Now its CreateDevice calls on with the object back on
+  the vtable it came with (`adopt::AsGiven`), its copy put back after (an object another tool moved meanwhile
+  is left there, logged); the device and swap chains stay on their copies (ReShade wraps those in objects of
+  its own, which read no vtable). The log names the DLL the exe's Direct3DCreate9 import leads to - its path,
+  `ReShade <version>` from its ReShadeVersion export, `in the game's folder in front of the system's` for one in
+  Bin32 - and where the first CreateDevice goes. test_adopt's "reshade" and "overlay+reshade" (those players'
+  set-up) play it with `tests/fake_reshade.cpp`: the build before failed 7 checks there (CreateDevice and all
+  after it), and with the stand-in calling 0 as ReShade does it crashed as theirs did; `tests/test_asgiven.cpp`
+  (19 checks) runs AsGiven's other ways.
 - **The overlay's DirectInput** is wrappers, a class for the mouse and one for the keyboard: the guard
   hooks each class (the input guard, above; `tests/test_input.cpp overlay`).
 - **Exit**: DllMain does nothing on a process exit (RE0CabbyCodes hung on close: its teardown under the
@@ -1896,6 +1919,10 @@ tick, overlay, input hooks), and the rest is the user's first sessions. In parti
   bio4.exe's chains back to ours; another of their mods may).
 - The crash logger's changes (2026-11-10, "The crash logger"): `tests/test_crash.cpp` only - not seen at a
   real crash, beside re4_tweaks' CrashDumps lock or on Windows.
+- ReShade's d3d9.dll in Bin32 on Windows (2026-12-03, "Windows"): fixed from RE6CabbyCodes' players' logs and
+  run offline against a stand-in only (`test_adopt` reshade, overlay+reshade; `test_asgiven`) - not seen with
+  ReShade's own DLL. Its next log there should name it (`it led to d3d9.dll+0x... - ...\Bin32\d3d9.dll: ReShade
+  ...`) and say `the game's CreateDevice ... the IDirect3D9 back on the vtable it came with`.
 - The Add list (2026-10-13; Add to the case, case items only, since 2026-10-14) was drawn and driven
   offline only - the real `overlay.cpp` under Wine with scripted ImGui input and a software rasteriser - not
   yet in the game. What the game does with
